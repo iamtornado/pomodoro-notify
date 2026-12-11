@@ -15,8 +15,8 @@ using Windows.UI.Notifications;
 
 [assembly:System.Reflection.AssemblyTitle("番茄钟")]
 [assembly:System.Reflection.AssemblyDescription("通过 Windows 原生通知手动衔接工作和休息")]
-[assembly:System.Reflection.AssemblyVersion("1.1.0.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.1.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.1.1.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.1.1.0")]
 
 static class App {
     const string Group = "PomodoroNotify";
@@ -165,7 +165,7 @@ static class App {
         string title=c.Work?"工作时间到":"休息时间到";
         string next=mode.Label(!c.Work);
         if(mode.Demo) title="演示："+title;
-        xml.LoadXml("<toast launch='action=view'><visual><binding template='ToastGeneric'><text>"+
+        xml.LoadXml("<toast launch='action=view' scenario='reminder'><visual><binding template='ToastGeneric'><text>"+
             title+"</text><text>点击下方按钮继续或结束。关闭通知不会自动进入下一段。</text></binding></visual>"+
             "<actions><action content='"+next+"' arguments='"+ActionArgument("next",c.Token).Replace("&","&amp;")+"' activationType='foreground'/>"+
             "<action content='结束' arguments='"+ActionArgument("stop",c.Token).Replace("&","&amp;")+"' activationType='foreground'/></actions></toast>");
@@ -527,6 +527,11 @@ static class App {
         Assert(TrayText(m,b,w.Due)=="番茄钟 · 休息剩余 10:00","break tray initial text");
         Assert(TrayText(m,b,b.Due)=="番茄钟 · 休息时间到，等待选择","break waiting text");
         Assert(TrayText(new Mode(true),w,now).Length<63,"Windows Framework tooltip cap");
+        foreach(var phase in new[] { w,b }) {
+            var reminder=Payload(m,phase);
+            Assert(reminder.SelectNodes("/toast[@scenario='reminder']").Length==1,"persistent Windows reminder");
+            Assert(reminder.SelectNodes("/toast/actions/action").Length==2,"reminder has both buttons");
+        }
         var stop=ActionArgument("stop",b.Token);
         Assert(Resolve(b,stop,b.Due)=="stop","exact issued notification action");
         Assert(Resolve(b,"action=view",b.Due)==null,"notification card doesn't end");

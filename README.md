@@ -16,3 +16,4 @@
 - 在 PowerShell 中执行 `& "$env:LOCALAPPDATA\Programs\PomodoroNotify\PomodoroNotify.exe" --stop` 可结束当前计时；`--uninstall` 可移除本用户的快捷方式和通知注册，再手动移除程序目录。
 - **out\PomodoroNotify.exe --demo** 尝试各 8 秒的工作与休息，和正式计时分开；**--demo-remove** 移除演示入口。
 
+到点弹窗会保留，直到你点按钮或手动关闭。关闭通知不会自动进入下一段。
