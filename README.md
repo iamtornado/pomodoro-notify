@@ -1,2 +1,18 @@
-# pomodoro-notify
-A Windows 11 Pomodoro timer with native notifications and a tray countdown.
+# 番茄钟 · Pomodoro Notify
+
+一个没有主窗口的 Windows 11 番茄钟：工作 30 分钟、休息 10 分钟，是否继续由你决定。
+
+1. 解压并双击 **PomodoroNotify.exe**，立即开始 30 分钟工作。以后也可从「开始」菜单打开「番茄钟」。
+2. 将鼠标放在任务栏右下角的番茄钟图标上，可看到「工作剩余 29:59」或「休息剩余 09:59」。如果图标收在 **˄** 里，点开即可；也可在 Windows「设置 → 个性化 → 任务栏 → 其他系统托盘图标」中将它固定显示。
+3. 到点后，点 Windows 通知里的 **休息 10 分钟** 或 **开始工作 30 分钟**，也可以点 **结束**。若通知收起了，可以按 **Win + N** 查看，或者直接右键托盘图标选择下一段。只点通知正文、关闭通知或不操作都不会自动继续。
+4. 结束后，托盘图标会消失。再次从「开始」菜单打开，即可开始一轮新的工作。
+
+## 运行与构建
+
+- Windows 11 x64，使用系统自带的 .NET Framework，不需要管理员权限或网络。
+- 需要弹窗时，请开启 Windows 通知。若系统只把通知放入通知中心，托盘仍可查看倒计时和接续。
+- 程序不随 Windows 开机启动；重登后重新打开「番茄钟」，会按保存的截止时间恢复。反复打开不会重置正在进行的计时。
+- 在源码目录运行 **build.cmd**，用 Windows 自带的 C# 编译器生成 **out\PomodoroNotify.exe** 并执行逻辑测试，无需下载 NuGet 依赖。用新版 exe 覆盖安装时，先结束上一轮计时。
+- 在 PowerShell 中执行 `& "$env:LOCALAPPDATA\Programs\PomodoroNotify\PomodoroNotify.exe" --stop` 可结束当前计时；`--uninstall` 可移除本用户的快捷方式和通知注册，再手动移除程序目录。
+- **out\PomodoroNotify.exe --demo** 尝试各 8 秒的工作与休息，和正式计时分开；**--demo-remove** 移除演示入口。
+
