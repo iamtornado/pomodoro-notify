@@ -15,8 +15,8 @@ using Windows.UI.Notifications;
 
 [assembly:System.Reflection.AssemblyTitle("番茄钟")]
 [assembly:System.Reflection.AssemblyDescription("通过 Windows 原生通知手动衔接工作和休息")]
-[assembly:System.Reflection.AssemblyVersion("1.1.1.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.1.1.0")]
+[assembly:System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.2.0.0")]
 
 static class App {
     const string Group = "PomodoroNotify";
@@ -36,7 +36,11 @@ static class App {
         internal string NotifiedFile { get { return Path.Combine(Data,"notified.txt"); } }
         internal string Link { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Title+".lnk"); } }
         internal TimeSpan Duration(bool work) { return Demo ? TimeSpan.FromSeconds(8) : TimeSpan.FromMinutes(work?30:10); }
-        internal string Label(bool work) { return (work?"开始工作 ":"休息 ")+(Demo?"8 秒":work?"30 分钟":"10 分钟"); }
+        string DurationLabel(bool work) { return Demo?"8 秒":work?"30 分钟":"10 分钟"; }
+        internal string Label(bool work) { return (work?"开始工作 ":"休息 ")+DurationLabel(work); }
+        internal string TrayLabel(bool work,bool active) {
+            return (active?"立即":"开始")+(work?"工作 ":"休息 ")+DurationLabel(work);
+        }
         internal string ComKey { get { return RegisterRoot+@"CLSID\"+Clsid.ToString("B"); } }
         internal void Log(string message) {
             try {
@@ -260,9 +264,12 @@ static class App {
             using(var iconAsset=CreateTrayIcon())
             using(var icon=new WinForms.NotifyIcon())
             using(var timer=new WinForms.Timer()) {
-                var next=new WinForms.ToolStripMenuItem();
+                var work=new WinForms.ToolStripMenuItem();
+                var rest=new WinForms.ToolStripMenuItem();
                 var end=new WinForms.ToolStripMenuItem("结束番茄钟");
-                menu.Items.Add(next);
+                menu.Items.Add(work);
+                menu.Items.Add(rest);
+                menu.Items.Add(new WinForms.ToolStripSeparator());
                 menu.Items.Add(end);
                 icon.Icon=iconAsset;
                 icon.ContextMenuStrip=menu;
@@ -306,11 +313,19 @@ static class App {
                 menu.Opening+=delegate(object sender,System.ComponentModel.CancelEventArgs e) {
                     selected=Read(mode);
                     if(selected==null) { e.Cancel=true; return; }
-                    next.Text=mode.Label(!selected.Work);
-                    next.Enabled=DateTimeOffset.UtcNow>=selected.Due;
+                    var now=DateTimeOffset.UtcNow;
+                    bool active=selected.Due>now;
+                    work.Text=mode.TrayLabel(true,active && !selected.Work);
+                    rest.Text=mode.TrayLabel(false,active && selected.Work);
+                    work.Enabled=CanStartFromTray(selected,true,now);
+                    rest.Enabled=CanStartFromTray(selected,false,now);
                 };
-                next.Click+=delegate {
-                    if(selected!=null) Click(mode,mode.Id,ActionArgument("next",selected.Token),"tray");
+                work.Click+=delegate {
+                    if(selected!=null) StartFromTray(mode,selected.Token,true);
+                    refresh();
+                };
+                rest.Click+=delegate {
+                    if(selected!=null) StartFromTray(mode,selected.Token,false);
                     refresh();
                 };
                 end.Click+=delegate {
@@ -332,10 +347,38 @@ static class App {
     }
 
     static void Begin(Mode mode,bool work,DateTimeOffset now) {
-        Cycle next=new Cycle(work,now.Add(mode.Duration(work)));
+        Begin(mode,new Cycle(work,now.Add(mode.Duration(work))));
+    }
+
+    static void Begin(Mode mode,Cycle next) {
         Save(mode,next);
         LaunchWorker(mode);
-        mode.Log("started "+(work?"work":"break")+" until "+next.Due.ToString("o"));
+        mode.Log("started "+(next.Work?"work":"break")+" until "+next.Due.ToString("o"));
+    }
+
+    static bool CanStartFromTray(Cycle current,bool work,DateTimeOffset now) {
+        return current==null || current.Due<=now || current.Work!=work;
+    }
+
+    static Cycle TraySuccessor(Mode mode,Cycle current,Guid selectedToken,bool work,DateTimeOffset now) {
+        if(current==null || current.Token!=selectedToken || !CanStartFromTray(current,work,now))
+            return null;
+        return new Cycle(work,now.Add(mode.Duration(work)));
+    }
+
+    static void StartFromTray(Mode mode,Guid selectedToken,bool work) {
+        Locked(mode,delegate {
+            Cycle next=TraySuccessor(mode,Read(mode),selectedToken,work,DateTimeOffset.UtcNow);
+            if(next!=null) {
+                // Commit the new token before removing the old reminder. Any button already
+                // on its way into the activation callback can no longer change this timer.
+                Begin(mode,next);
+                try { RemoveHistory(mode); }
+                catch(Exception e) { mode.Log("old reminder cleanup failed 0x"+e.HResult.ToString("X8")); }
+                mode.Log("handled "+(work?"work":"break")+" via tray");
+            }
+            return 0;
+        });
     }
 
     static void Open(Mode mode) {
@@ -541,6 +584,23 @@ static class App {
 
         Assert(Payload(m,w).GetXml().Contains("休息 10 分钟"),"work toast label");
         Assert(Payload(m,b).GetXml().Contains("开始工作 30 分钟"),"break toast label");
+        Assert(m.TrayLabel(true,true)=="立即工作 30 分钟","early work menu label");
+        Assert(m.TrayLabel(false,true)=="立即休息 10 分钟","early rest menu label");
+        Assert(m.TrayLabel(true,false)=="开始工作 30 分钟" && m.TrayLabel(false,false)=="开始休息 10 分钟","waiting menu labels");
+        Assert(CanStartFromTray(null,true,now) && CanStartFromTray(null,false,now),"idle menu permits both phases");
+        Assert(!CanStartFromTray(w,true,now) && CanStartFromTray(w,false,now),"active work only allows early rest");
+        var switchedRest=TraySuccessor(m,w,w.Token,false,now);
+        Assert(switchedRest!=null && !switchedRest.Work && switchedRest.Due==now.Add(m.Duration(false)) && switchedRest.Token!=w.Token,"early rest starts full duration with new token");
+        Assert(CanStartFromTray(switchedRest,true,now) && !CanStartFromTray(switchedRest,false,now),"active rest only allows early work");
+        var switchedWork=TraySuccessor(m,switchedRest,switchedRest.Token,true,now);
+        Assert(switchedWork!=null && switchedWork.Work && switchedWork.Due==now.Add(m.Duration(true)) && switchedWork.Token!=switchedRest.Token,"early work starts full duration with new token");
+        Assert(TraySuccessor(m,w,w.Token,true,now)==null,"same active phase cannot restart");
+        Assert(TraySuccessor(m,switchedRest,w.Token,true,now)==null,"stale menu cannot undo newer timer");
+        Assert(TraySuccessor(m,null,w.Token,false,now)==null,"stale menu cannot resurrect stopped timer");
+        Assert(CanStartFromTray(w,true,w.Due) && CanStartFromTray(w,false,w.Due),"after expiry can choose either phase");
+        Assert(TraySuccessor(m,w,w.Token,true,w.Due).Work,"explicit repeat of completed work");
+        Assert(Resolve(switchedRest,ActionArgument("next",w.Token),switchedRest.Due)==null,"old next toast invalid even after new deadline");
+        Assert(Resolve(switchedRest,ActionArgument("stop",w.Token),switchedRest.Due)==null,"old stop toast invalid even after new deadline");
         return 0;
     }
 
