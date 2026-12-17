@@ -14,7 +14,7 @@ using Windows.Data.Xml.Dom;
 using Windows.UI.Notifications;
 
 [assembly:System.Reflection.AssemblyTitle("番茄钟")]
-[assembly:System.Reflection.AssemblyDescription("通过 Windows 原生通知手动衔接工作和休息")]
+[assembly:System.Reflection.AssemblyDescription("通过 Windows 原生通知提醒休息，由你开始下一轮工作")]
 [assembly:System.Reflection.AssemblyVersion("1.2.0.0")]
 [assembly:System.Reflection.AssemblyFileVersion("1.2.0.0")]
 
@@ -38,6 +38,9 @@ static class App {
         internal TimeSpan Duration(bool work) { return Demo ? TimeSpan.FromSeconds(8) : TimeSpan.FromMinutes(work?30:10); }
         string DurationLabel(bool work) { return Demo?"8 秒":work?"30 分钟":"10 分钟"; }
         internal string Label(bool work) { return (work?"开始工作 ":"休息 ")+DurationLabel(work); }
+        internal TimeSpan ReminderInterval { get { return Demo ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(2); } }
+        internal TimeSpan SnoozeLength { get { return Demo ? TimeSpan.FromSeconds(5) : TimeSpan.FromMinutes(5); } }
+        internal string SnoozeLabel { get { return Demo ? "延后 5 秒" : "延后 5 分钟"; } }
         internal string TrayLabel(bool work,bool active) {
             return (active?"立即":"开始")+(work?"工作 ":"休息 ")+DurationLabel(work);
         }
@@ -52,23 +55,75 @@ static class App {
         }
     }
 
+    // A deadline and an acknowledgement are different facts. A pending break
+    // survives a dismissed/muted toast, a suspended worker and an app restart.
+    internal enum Phase { Work, Snoozed, PendingBreak, Rest, Ready }
     internal sealed class Cycle {
-        internal readonly bool Work;
+        internal readonly Phase Stage;
         internal readonly DateTimeOffset Due;
         internal readonly Guid Token;
-        internal Cycle(bool work, DateTimeOffset due) : this(work,due,Guid.NewGuid()) {}
-        internal Cycle(bool work, DateTimeOffset due, Guid token) { Work=work; Due=due; Token=token; }
-        internal string Serialize() { return (Work?"work":"break")+" "+Due.UtcDateTime.Ticks.ToString(CultureInfo.InvariantCulture)+" "+Token.ToString("N"); }
-        internal static Cycle Parse(string text) {
-            var parts = text.Trim().Split(' ');
-            Guid token;
-            long ticks;
-            if (parts.Length != 3 || (parts[0]!="work" && parts[0]!="break") ||
-                !long.TryParse(parts[1],NumberStyles.None,CultureInfo.InvariantCulture,out ticks) ||
-                ticks<=0 || ticks>=DateTime.MaxValue.Ticks ||
-                !Guid.TryParseExact(parts[2],"N",out token)) return null;
-            return new Cycle(parts[0]=="work",new DateTimeOffset(ticks,TimeSpan.Zero),token);
+        internal readonly bool Snoozed;
+        internal readonly DateTimeOffset? RemindAt;
+        internal Cycle(Phase stage,DateTimeOffset due,bool snoozed,DateTimeOffset? remindAt)
+            : this(stage,due,Guid.NewGuid(),snoozed,remindAt) {}
+        Cycle(Phase stage,DateTimeOffset due,Guid token,bool snoozed,DateTimeOffset? remindAt) {
+            Stage=stage; Due=due; Token=token; Snoozed=snoozed; RemindAt=remindAt;
         }
+        internal Cycle AfterReminder(Mode mode,DateTimeOffset now,bool submitted) {
+            return new Cycle(Stage,Due,Token,Snoozed,(Stage==Phase.PendingBreak || !submitted) ? now.Add(mode.ReminderInterval) : (DateTimeOffset?)null);
+        }
+        internal string Serialize() {
+            return "v2 "+Stage+" "+Ticks(Due)+" "+Token.ToString("N")+" "+(Snoozed?"1":"0")+" "+
+                (RemindAt.HasValue?Ticks(RemindAt.Value):"0");
+        }
+        static string Ticks(DateTimeOffset time) {
+            return time.UtcDateTime.Ticks.ToString(CultureInfo.InvariantCulture);
+        }
+        static bool TryTime(string text,out DateTimeOffset time) {
+            long ticks;
+            time=default(DateTimeOffset);
+            if(!long.TryParse(text,NumberStyles.None,CultureInfo.InvariantCulture,out ticks) ||
+                ticks<=0 || ticks>=DateTime.MaxValue.Ticks) return false;
+            time=new DateTimeOffset(ticks,TimeSpan.Zero);
+            return true;
+        }
+        internal static Cycle Parse(string text) {
+            var parts=text.Trim().Split(' ');
+            Guid token;
+            DateTimeOffset due;
+            if(parts.Length==3 && (parts[0]=="work" || parts[0]=="break") &&
+                TryTime(parts[1],out due) && Guid.TryParseExact(parts[2],"N",out token)) {
+                // Legacy breaks were always explicitly started. Keep the timing,
+                // but invalidate old notification actions when the new phase advances.
+                return new Cycle(parts[0]=="work"?Phase.Work:Phase.Rest,due,token,false,null);
+            }
+            Phase stage;
+            DateTimeOffset reminder;
+            if(parts.Length!=6 || parts[0]!="v2" ||
+                !Enum.TryParse<Phase>(parts[1],out stage) || stage.ToString()!=parts[1] ||
+                !TryTime(parts[2],out due) || !Guid.TryParseExact(parts[3],"N",out token) ||
+                (parts[4]!="0" && parts[4]!="1") ||
+                (parts[5]!="0" && !TryTime(parts[5],out reminder))) return null;
+            DateTimeOffset? next=TryTime(parts[5],out reminder)?reminder:(DateTimeOffset?)null;
+            if((stage==Phase.PendingBreak && !next.HasValue) ||
+                (next.HasValue && stage!=Phase.PendingBreak && stage!=Phase.Ready)) return null;
+            return new Cycle(stage,due,token,parts[4]=="1",next);
+        }
+    }
+
+    static Cycle Advance(Mode mode,Cycle current,DateTimeOffset now) {
+        if(current==null || current.Due>now) return current;
+        if(current.Stage==Phase.Work || current.Stage==Phase.Snoozed)
+            return new Cycle(Phase.PendingBreak,current.Due.Add(mode.Duration(false)),current.Snoozed,now);
+        if(current.Stage==Phase.Rest)
+            return new Cycle(Phase.Ready,current.Due,current.Snoozed,now);
+        return current; // Never turn an unseen break, or 'ready', into work.
+    }
+
+    static bool NeedsTick(Cycle c,DateTimeOffset now) {
+        if(c==null) return false;
+        return ((c.Stage==Phase.Work || c.Stage==Phase.Snoozed || c.Stage==Phase.Rest) && c.Due<=now) ||
+            (c.RemindAt.HasValue && c.RemindAt.Value<=now);
     }
 
     [MTAThread] static int Main(string[] args) {
@@ -164,15 +219,26 @@ static class App {
         catch (Exception e) { if(unchecked((uint)e.HResult)!=0x80070490U) throw; }
     }
 
-    static XmlDocument Payload(Mode mode,Cycle c) {
+    static string Button(string label,string command,Guid token) {
+        return "<action content='"+label+"' arguments='"+ActionArgument(command,token).Replace("&","&amp;")+
+            "' activationType='foreground'/>";
+    }
+
+    static XmlDocument Payload(Mode mode,Cycle c,DateTimeOffset now) {
         var xml=new XmlDocument();
-        string title=c.Work?"工作时间到":"休息时间到";
-        string next=mode.Label(!c.Work);
+        bool pending=c.Stage==Phase.PendingBreak;
+        string title=pending?(c.Due<=now?"请先休息":"工作时间到，该休息了"):"休息时间到";
+        string detail=pending?(c.Due<=now?"这轮休息还没有确认。点「已看到」，从现在开始完整休息。":
+            "休息已经开始。没点「已看到」会继续提醒。"):"准备好后，再手动开始下一轮工作。";
         if(mode.Demo) title="演示："+title;
+        string actions=pending ? Button("已看到","ack",c.Token) : Button(mode.Label(true),"work",c.Token);
+        if(pending && !c.Snoozed) actions+=Button(mode.SnoozeLabel,"snooze",c.Token);
+        actions+=Button("结束","stop",c.Token);
+        // Break reminders get a single tray-process sound even if the toast
+        // isn't displayed. Suppress the duplicate toast audio in that phase.
         xml.LoadXml("<toast launch='action=view' scenario='reminder'><visual><binding template='ToastGeneric'><text>"+
-            title+"</text><text>点击下方按钮继续或结束。关闭通知不会自动进入下一段。</text></binding></visual>"+
-            "<actions><action content='"+next+"' arguments='"+ActionArgument("next",c.Token).Replace("&","&amp;")+"' activationType='foreground'/>"+
-            "<action content='结束' arguments='"+ActionArgument("stop",c.Token).Replace("&","&amp;")+"' activationType='foreground'/></actions></toast>");
+            title+"</text><text>"+detail+"</text></binding></visual><actions>"+actions+"</actions>"+
+            (pending?"<audio silent='true'/>":"")+"</toast>");
         return xml;
     }
 
@@ -192,17 +258,20 @@ static class App {
     }
 
     static string TrayText(Mode mode,Cycle c,DateTimeOffset now) {
-        string prefix=mode.Title+" · "+(c.Work?"工作":"休息");
-        int seconds=(int)Math.Ceiling(Math.Max(0,Math.Min(mode.Duration(c.Work).TotalSeconds,(c.Due-now).TotalSeconds)));
-        if(seconds<=0) return prefix+"时间到，等待选择";
-        return prefix+"剩余 "+(seconds/60).ToString("00",CultureInfo.InvariantCulture)+":"+
-            (seconds%60).ToString("00",CultureInfo.InvariantCulture);
+        string prefix=mode.Title+" · ";
+        if(c.Stage==Phase.Ready) return prefix+"休息时间到，等待开始工作";
+        if(c.Stage==Phase.PendingBreak && c.Due<=now) return prefix+"请先休息（未确认）";
+        string phase=c.Stage==Phase.Work?"工作":c.Stage==Phase.Snoozed?"已延后":"休息";
+        int seconds=(int)Math.Ceiling(Math.Max(0,(c.Due-now).TotalSeconds));
+        return prefix+phase+"剩余 "+(seconds/60).ToString("00",CultureInfo.InvariantCulture)+":"+
+            (seconds%60).ToString("00",CultureInfo.InvariantCulture)+
+            (c.Stage==Phase.PendingBreak?"（未确认）":"");
     }
 
-    static Draw.Icon CreateTrayIcon() {
+    static Draw.Icon CreateTrayIcon(Draw.Color color) {
         using(var bitmap=new Draw.Bitmap(32,32))
         using(var g=Draw.Graphics.FromImage(bitmap))
-        using(var fill=new Draw.SolidBrush(Draw.Color.FromArgb(17,112,98)))
+        using(var fill=new Draw.SolidBrush(color))
         using(var pen=new Draw.Pen(Draw.Color.White,2.5f)) {
             g.SmoothingMode=Draw.Drawing2D.SmoothingMode.AntiAlias;
             g.FillEllipse(fill,2,2,28,28);
@@ -216,27 +285,49 @@ static class App {
         }
     }
 
-    static bool AlreadyNotified(Mode mode,string token) {
-        try { return File.ReadAllText(mode.NotifiedFile)==token; }
-        catch(FileNotFoundException) { return false; }
-        catch(DirectoryNotFoundException) { return false; }
+    static void ClearReminder(Mode mode) {
+        try { RemoveHistory(mode); }
+        catch(Exception e) { mode.Log("old reminder cleanup failed 0x"+e.HResult.ToString("X8")); }
     }
 
-    static void NotifyDue(Mode mode,Cycle c,bool replay) {
-        string token=c.Token.ToString("N");
-        if(!replay && AlreadyNotified(mode,token)) return;
+    static bool NotifyDue(Mode mode,Cycle c,DateTimeOffset now) {
+        if(c.Stage==Phase.PendingBreak) {
+            try { System.Media.SystemSounds.Exclamation.Play(); }
+            catch(Exception e) { mode.Log("sound unavailable 0x"+e.HResult.ToString("X8")); }
+        }
         try {
             var n=Notifier(mode);
             CheckEnabled(n);
-            var toast=new ToastNotification(Payload(mode,c)) {
-                Tag=token.Substring(0,16),Group=Group
+            var toast=new ToastNotification(Payload(mode,c,now)) {
+                // Reuse one Toast slot on every retry rather than adding entries.
+                Tag="timer-current",Group=Group
             };
             n.Show(toast);
-            AtomicWrite(mode.NotifiedFile,System.Text.Encoding.ASCII.GetBytes(token));
-            mode.Log((replay?"reshown ":"notified ")+(c.Work?"work":"break"));
+            mode.Log("notification submitted "+c.Stage);
+            return true;
         } catch(Exception e) {
             mode.Log("toast unavailable "+e.GetType().Name+" 0x"+e.HResult.ToString("X8"));
+            return false;
         }
+    }
+
+    static Cycle ProcessTime(Mode mode,DateTimeOffset now) {
+        Cycle current=Read(mode);
+        Cycle next=Advance(mode,current,now);
+        if(next==null) return null;
+        if(!Object.ReferenceEquals(current,next)) {
+            Save(mode,next);
+            ClearReminder(mode);
+            mode.Log("advanced "+next.Stage);
+        }
+        if(next.RemindAt.HasValue && next.RemindAt.Value<=now) {
+            // Submission is not acknowledgement. One fresh reminder after a
+            // resume; no burst for every elapsed interval while suspended.
+            bool submitted=NotifyDue(mode,next,now);
+            next=next.AfterReminder(mode,now,submitted);
+            Save(mode,next);
+        }
+        return next;
     }
 
     static int Worker(Mode mode) {
@@ -261,21 +352,26 @@ static class App {
             if(!first) return;
             using(var context=new WinForms.ApplicationContext())
             using(var menu=new WinForms.ContextMenuStrip())
-            using(var iconAsset=CreateTrayIcon())
+            using(var workIcon=CreateTrayIcon(Draw.Color.FromArgb(17,112,98)))
+            using(var breakIcon=CreateTrayIcon(Draw.Color.FromArgb(37,99,175)))
+            using(var pendingIcon=CreateTrayIcon(Draw.Color.FromArgb(181,87,5)))
             using(var icon=new WinForms.NotifyIcon())
             using(var timer=new WinForms.Timer()) {
                 var work=new WinForms.ToolStripMenuItem();
                 var rest=new WinForms.ToolStripMenuItem();
+                var ack=new WinForms.ToolStripMenuItem("已看到");
+                var snooze=new WinForms.ToolStripMenuItem(mode.SnoozeLabel);
                 var end=new WinForms.ToolStripMenuItem("结束番茄钟");
                 menu.Items.Add(work);
                 menu.Items.Add(rest);
+                menu.Items.Add(ack);
+                menu.Items.Add(snooze);
                 menu.Items.Add(new WinForms.ToolStripSeparator());
                 menu.Items.Add(end);
-                icon.Icon=iconAsset;
+                icon.Icon=workIcon;
                 icon.ContextMenuStrip=menu;
                 Cycle selected=null;
                 bool retired=false;
-                Guid attempted=Guid.Empty;
                 Action refresh=delegate {
                     if(retired) return;
                     Cycle c=Read(mode);
@@ -294,48 +390,39 @@ static class App {
                         return;
                     }
                     var now=DateTimeOffset.UtcNow;
+                    if(NeedsTick(c,now)) Locked(mode,delegate { c=ProcessTime(mode,DateTimeOffset.UtcNow); return 0; });
+                    if(c==null) return;
                     string label=TrayText(mode,c,now);
                     if(icon.Text!=label) icon.Text=label;
+                    var asset=c.Stage==Phase.Work?workIcon:c.Stage==Phase.Rest || c.Stage==Phase.Ready?breakIcon:pendingIcon;
+                    if(!Object.ReferenceEquals(icon.Icon,asset)) icon.Icon=asset;
                     if(!icon.Visible) {
                         icon.Visible=true;
                         mode.Log("tray shown");
                     }
-                    if(c.Due<=now && attempted!=c.Token) {
-                        attempted=c.Token;
-                        Locked(mode,delegate {
-                            Cycle latest=Read(mode);
-                            if(latest!=null && latest.Token==c.Token && latest.Due<=DateTimeOffset.UtcNow)
-                                NotifyDue(mode,latest,false);
-                            return 0;
-                        });
-                    }
                 };
                 menu.Opening+=delegate(object sender,System.ComponentModel.CancelEventArgs e) {
-                    selected=Read(mode);
-                    if(selected==null) { e.Cancel=true; return; }
-                    var now=DateTimeOffset.UtcNow;
-                    bool active=selected.Due>now;
-                    work.Text=mode.TrayLabel(true,active && !selected.Work);
-                    rest.Text=mode.TrayLabel(false,active && selected.Work);
-                    work.Enabled=CanStartFromTray(selected,true,now);
-                    rest.Enabled=CanStartFromTray(selected,false,now);
-                };
-                work.Click+=delegate {
-                    if(selected!=null) StartFromTray(mode,selected.Token,true);
-                    refresh();
-                };
-                rest.Click+=delegate {
-                    if(selected!=null) StartFromTray(mode,selected.Token,false);
-                    refresh();
-                };
-                end.Click+=delegate {
-                    if(selected!=null) Locked(mode,delegate {
-                        Cycle latest=Read(mode);
-                        if(latest!=null && latest.Token==selected.Token) { Stop(mode); mode.Log("handled stop via tray"); }
+                    Locked(mode,delegate {
+                        selected=ProcessTime(mode,DateTimeOffset.UtcNow);
                         return 0;
                     });
+                    if(selected==null) { e.Cancel=true; return; }
+                    work.Text=mode.TrayLabel(true,selected.Stage==Phase.Rest);
+                    rest.Text=selected.Stage==Phase.PendingBreak?"从现在开始完整休息":mode.TrayLabel(false,selected.Stage==Phase.Work || selected.Stage==Phase.Snoozed);
+                    work.Enabled=selected.Stage==Phase.Ready || selected.Stage==Phase.Rest;
+                    rest.Enabled=selected.Stage!=Phase.Rest;
+                    ack.Visible=selected.Stage==Phase.PendingBreak;
+                    snooze.Visible=selected.Stage==Phase.PendingBreak && !selected.Snoozed;
+                };
+                Action<string> handle=delegate(string command) {
+                    if(selected!=null) Click(mode,mode.Id,ActionArgument(command,selected.Token),"tray");
                     refresh();
                 };
+                work.Click+=delegate { handle("work"); };
+                rest.Click+=delegate { handle("rest"); };
+                ack.Click+=delegate { handle("ack"); };
+                snooze.Click+=delegate { handle("snooze"); };
+                end.Click+=delegate { handle("stop"); };
                 timer.Interval=400;
                 timer.Tick+=delegate { refresh(); };
                 timer.Start();
@@ -346,73 +433,41 @@ static class App {
         }
     }
 
-    static void Begin(Mode mode,bool work,DateTimeOffset now) {
-        Begin(mode,new Cycle(work,now.Add(mode.Duration(work))));
-    }
-
     static void Begin(Mode mode,Cycle next) {
         Save(mode,next);
         LaunchWorker(mode);
-        mode.Log("started "+(next.Work?"work":"break")+" until "+next.Due.ToString("o"));
-    }
-
-    static bool CanStartFromTray(Cycle current,bool work,DateTimeOffset now) {
-        return current==null || current.Due<=now || current.Work!=work;
-    }
-
-    static Cycle TraySuccessor(Mode mode,Cycle current,Guid selectedToken,bool work,DateTimeOffset now) {
-        if(current==null || current.Token!=selectedToken || !CanStartFromTray(current,work,now))
-            return null;
-        return new Cycle(work,now.Add(mode.Duration(work)));
-    }
-
-    static void StartFromTray(Mode mode,Guid selectedToken,bool work) {
-        Locked(mode,delegate {
-            Cycle next=TraySuccessor(mode,Read(mode),selectedToken,work,DateTimeOffset.UtcNow);
-            if(next!=null) {
-                // Commit the new token before removing the old reminder. Any button already
-                // on its way into the activation callback can no longer change this timer.
-                Begin(mode,next);
-                try { RemoveHistory(mode); }
-                catch(Exception e) { mode.Log("old reminder cleanup failed 0x"+e.HResult.ToString("X8")); }
-                mode.Log("handled "+(work?"work":"break")+" via tray");
-            }
-            return 0;
-        });
+        mode.Log("started "+next.Stage+" until "+next.Due.ToString("o"));
     }
 
     static void Open(Mode mode) {
         Cycle c=Read(mode);
         var now=DateTimeOffset.UtcNow;
-        if(c==null) { Begin(mode,true,now); return; }
+        if(c==null) { Begin(mode,new Cycle(Phase.Work,now.Add(mode.Duration(true)),false,null)); return; }
         LaunchWorker(mode);
-        if(c.Due<=now) NotifyDue(mode,c,true);
+        if(NeedsTick(c,now)) ProcessTime(mode,now);
     }
-
 
     static string ActionArgument(string command,Guid token) { return "action="+command+"&token="+token.ToString("N"); }
 
     static bool IsAction(string argument,string command,Guid token) {
-        return String.Equals(argument,ActionArgument(command,token),StringComparison.Ordinal) ||
-            String.Equals(argument,command+":"+token.ToString("N"),StringComparison.Ordinal);
+        return String.Equals(argument,ActionArgument(command,token),StringComparison.Ordinal);
     }
 
-    static string Resolve(Cycle c,string activation,DateTimeOffset now) {
-        if(c==null || String.IsNullOrEmpty(activation) || now<c.Due) return null;
-        if(IsAction(activation,"next",c.Token)) return c.Work?"break":"work";
-        if(IsAction(activation,"stop",c.Token)) return "stop";
+    static Cycle Successor(Mode mode,Cycle phase,string action,DateTimeOffset now,bool tray) {
+        if(phase==null) return null;
+        if(IsAction(action,"ack",phase.Token) && phase.Stage==Phase.PendingBreak) {
+            // Keep the automatic countdown for prompt acknowledgement. If the
+            // first alert was missed, offer the full break from this moment.
+            var due=phase.Due-now<=mode.Duration(false)-mode.ReminderInterval ? now.Add(mode.Duration(false)) : phase.Due;
+            return new Cycle(Phase.Rest,due,phase.Snoozed,null);
+        }
+        if(IsAction(action,"snooze",phase.Token) && phase.Stage==Phase.PendingBreak && !phase.Snoozed)
+            return new Cycle(Phase.Snoozed,now.Add(mode.SnoozeLength),true,null);
+        if(IsAction(action,"work",phase.Token) && (phase.Stage==Phase.Ready || (tray && phase.Stage==Phase.Rest)))
+            return new Cycle(Phase.Work,now.Add(mode.Duration(true)),false,null);
+        if(tray && IsAction(action,"rest",phase.Token) && phase.Stage!=Phase.Rest)
+            return new Cycle(Phase.Rest,now.Add(mode.Duration(false)),phase.Snoozed,null);
         return null;
-    }
-
-    static string IgnoredReason(Cycle c,string arg,DateTimeOffset now) {
-        if(String.IsNullOrEmpty(arg) || arg=="body" || arg=="action=view") return "card";
-        if(c==null) return "no cycle";
-        if(now<c.Due) return "before deadline";
-        if(arg.StartsWith("action=next&token=",StringComparison.Ordinal) ||
-           arg.StartsWith("action=stop&token=",StringComparison.Ordinal) ||
-           arg.StartsWith("next:",StringComparison.Ordinal) ||
-           arg.StartsWith("stop:",StringComparison.Ordinal)) return "stale or invalid token";
-        return "unrecognized argument";
     }
 
     static int Click(Mode mode,string id,string argument,string source) {
@@ -420,17 +475,23 @@ static class App {
         return Locked(mode,delegate {
             var now=DateTimeOffset.UtcNow;
             Cycle c=Read(mode);
-            string action=Resolve(c,argument,now);
-            if(action==null) {
-                mode.Log("ignored "+source+" activation: "+IgnoredReason(c,argument,now));
+            bool tray=source=="tray";
+            if(c!=null && IsAction(argument,"stop",c.Token) &&
+                (tray || c.Stage==Phase.PendingBreak || c.Stage==Phase.Ready)) {
+                Stop(mode);
+                mode.Log("handled stop via "+source);
                 return 0;
             }
-            if(action=="stop") Stop(mode);
-            else {
-                Begin(mode,action=="work",now);
-                RemoveHistory(mode);
-            }
-            mode.Log("handled "+action+" via "+source);
+            // Apply a stage transition before evaluating a late/stale command.
+            // An acknowledgement after the pending deadline still applies:
+            // PendingBreak deliberately doesn't advance merely with time.
+            if(c!=null && !Object.ReferenceEquals(Advance(mode,c,now),c))
+                c=ProcessTime(mode,now);
+            Cycle next=Successor(mode,c,argument,now,tray);
+            if(next==null) return 0;
+            Begin(mode,next);
+            ClearReminder(mode);
+            mode.Log("handled "+next.Stage+" via "+source);
             return 0;
         });
     }
@@ -447,7 +508,7 @@ static class App {
         Directory.CreateDirectory(mode.Data);
         var n=Notifier(mode);
         Cycle c=Read(mode);
-        var pending=c!=null && c.Due>DateTimeOffset.UtcNow && HasWorker(mode) ? "yes" : "no";
+        var pending=c!=null && HasWorker(mode) ? "yes" : "no";
         string visible="";
         try { visible=String.Join(",",ToastNotificationManager.History.GetHistory(mode.Id).Where(x=>x.Group==Group).Select(x=>x.Tag)); }
         catch (Exception e) { if(unchecked((uint)e.HResult)!=0x80070490U) throw; }
@@ -548,59 +609,73 @@ static class App {
 
     static void Assert(bool ok,string m) { if (!ok) throw new Exception("Test failed: "+m); }
     static int SelfTest() {
-        var now=DateTimeOffset.UtcNow;
         var m=new Mode(false);
-        var w=new Cycle(true,now.Add(m.Duration(true)));
-        Assert(w.Due-now==TimeSpan.FromMinutes(30),"work=30");
+        var now=new DateTimeOffset(2026,12,17,10,0,0,TimeSpan.Zero);
+        var work=new Cycle(Phase.Work,now.Add(m.Duration(true)),false,null);
+        Assert(work.Due-now==TimeSpan.FromMinutes(30),"work=30");
         Assert(m.Duration(false)==TimeSpan.FromMinutes(10),"rest=10");
-        Assert(Cycle.Parse(w.Serialize()).Token==w.Token,"state round-trip");
+        Assert(m.ReminderInterval==TimeSpan.FromMinutes(2),"reminder=2");
+        Assert(m.SnoozeLength==TimeSpan.FromMinutes(5),"snooze=5");
+        Assert(Cycle.Parse(work.Serialize()).Token==work.Token,"state round-trip");
         Assert(Cycle.Parse("bad saved state")==null,"malformed state");
-        Assert(Resolve(w,"next:"+w.Token.ToString("N"),now)==null,"early click");
-        Assert(Resolve(w,"body",w.Due)==null,"toast body does not advance");
-        Assert(Resolve(w,null,w.Due)==null,"no action does not advance");
-        Assert(Resolve(w,"next:"+w.Token.ToString("N"),w.Due)=="break","work -> break");
-        var b=new Cycle(false,w.Due.Add(m.Duration(false)));
-        Assert(Resolve(b,"next:"+w.Token.ToString("N"),b.Due)==null,"stale duplicate");
-        Assert(Resolve(b,"next:"+b.Token.ToString("N"),b.Due)=="work","break -> work");
-        Assert(Resolve(b,"stop:"+b.Token.ToString("N"),b.Due)=="stop","explicit stop");
-        Assert(TrayText(m,w,now)=="番茄钟 · 工作剩余 30:00","work tray initial text");
-        Assert(TrayText(m,w,now.AddSeconds(1.1))=="番茄钟 · 工作剩余 29:59","tray decreases");
-        Assert(TrayText(m,w,w.Due.AddMilliseconds(-1))=="番茄钟 · 工作剩余 00:01","round up before deadline");
-        Assert(TrayText(m,w,w.Due)=="番茄钟 · 工作时间到，等待选择","work waiting text");
-        Assert(TrayText(m,b,w.Due)=="番茄钟 · 休息剩余 10:00","break tray initial text");
-        Assert(TrayText(m,b,b.Due)=="番茄钟 · 休息时间到，等待选择","break waiting text");
-        Assert(TrayText(new Mode(true),w,now).Length<63,"Windows Framework tooltip cap");
-        foreach(var phase in new[] { w,b }) {
-            var reminder=Payload(m,phase);
-            Assert(reminder.SelectNodes("/toast[@scenario='reminder']").Length==1,"persistent Windows reminder");
-            Assert(reminder.SelectNodes("/toast/actions/action").Length==2,"reminder has both buttons");
-        }
-        var stop=ActionArgument("stop",b.Token);
-        Assert(Resolve(b,stop,b.Due)=="stop","exact issued notification action");
-        Assert(Resolve(b,"action=view",b.Due)==null,"notification card doesn't end");
-        Assert(Resolve(b,stop+"&other=1",b.Due)==null,"unexpected URL suffix rejected");
-        Assert(Resolve(b,ActionArgument("next",w.Token),b.Due)==null,"old tray or toast cannot advance");
-        Assert(Payload(m,b).SelectNodes("/toast/actions/action").Item(1).Attributes.GetNamedItem("arguments").NodeValue.ToString()==stop,"Windows XML button round-trip");
+        Assert(Cycle.Parse("break "+work.Due.UtcDateTime.Ticks+" "+work.Token.ToString("N")).Stage==Phase.Rest,"legacy explicit break");
+        Assert(Cycle.Parse(work.Serialize().Replace(" Work "," 0 "))==null,"reject numeric phase");
+        Assert(Object.ReferenceEquals(Advance(m,work,work.Due.AddMilliseconds(-1)),work),"before deadline stays working");
+        Assert(TrayText(m,work,now)=="番茄钟 · 工作剩余 30:00","work tray initial");
+        Assert(TrayText(m,work,now.AddSeconds(1.1))=="番茄钟 · 工作剩余 29:59","work tray decreases");
 
-        Assert(Payload(m,w).GetXml().Contains("休息 10 分钟"),"work toast label");
-        Assert(Payload(m,b).GetXml().Contains("开始工作 30 分钟"),"break toast label");
-        Assert(m.TrayLabel(true,true)=="立即工作 30 分钟","early work menu label");
-        Assert(m.TrayLabel(false,true)=="立即休息 10 分钟","early rest menu label");
-        Assert(m.TrayLabel(true,false)=="开始工作 30 分钟" && m.TrayLabel(false,false)=="开始休息 10 分钟","waiting menu labels");
-        Assert(CanStartFromTray(null,true,now) && CanStartFromTray(null,false,now),"idle menu permits both phases");
-        Assert(!CanStartFromTray(w,true,now) && CanStartFromTray(w,false,now),"active work only allows early rest");
-        var switchedRest=TraySuccessor(m,w,w.Token,false,now);
-        Assert(switchedRest!=null && !switchedRest.Work && switchedRest.Due==now.Add(m.Duration(false)) && switchedRest.Token!=w.Token,"early rest starts full duration with new token");
-        Assert(CanStartFromTray(switchedRest,true,now) && !CanStartFromTray(switchedRest,false,now),"active rest only allows early work");
-        var switchedWork=TraySuccessor(m,switchedRest,switchedRest.Token,true,now);
-        Assert(switchedWork!=null && switchedWork.Work && switchedWork.Due==now.Add(m.Duration(true)) && switchedWork.Token!=switchedRest.Token,"early work starts full duration with new token");
-        Assert(TraySuccessor(m,w,w.Token,true,now)==null,"same active phase cannot restart");
-        Assert(TraySuccessor(m,switchedRest,w.Token,true,now)==null,"stale menu cannot undo newer timer");
-        Assert(TraySuccessor(m,null,w.Token,false,now)==null,"stale menu cannot resurrect stopped timer");
-        Assert(CanStartFromTray(w,true,w.Due) && CanStartFromTray(w,false,w.Due),"after expiry can choose either phase");
-        Assert(TraySuccessor(m,w,w.Token,true,w.Due).Work,"explicit repeat of completed work");
-        Assert(Resolve(switchedRest,ActionArgument("next",w.Token),switchedRest.Due)==null,"old next toast invalid even after new deadline");
-        Assert(Resolve(switchedRest,ActionArgument("stop",w.Token),switchedRest.Due)==null,"old stop toast invalid even after new deadline");
+        var due=work.Due;
+        var pending=Advance(m,work,due);
+        Assert(pending.Stage==Phase.PendingBreak && pending.Due==due.AddMinutes(10) && pending.Token!=work.Token,"automatic break");
+        Assert(NeedsTick(pending,due),"first notice due");
+        var afterFail=pending.AfterReminder(m,due,false);
+        var afterSuccess=pending.AfterReminder(m,due,true);
+        Assert(afterFail.Serialize()==afterSuccess.Serialize(),"toast failure and success are both unacknowledged");
+        Assert(afterFail.RemindAt.Value==due.AddMinutes(2) && afterFail.Token==pending.Token,"retry unchanged token and interval");
+        Assert(!NeedsTick(afterFail,due.AddSeconds(119)) && NeedsTick(afterFail,due.AddMinutes(2)),"no rapid repeat");
+        var wake=due.AddHours(2);
+        var reboot=Cycle.Parse(afterFail.Serialize());
+        Assert(Advance(m,reboot,wake).Stage==Phase.PendingBreak && NeedsTick(reboot,wake),"unseen break survives restart and wake");
+        Assert(TrayText(m,reboot,wake).Contains("请先休息"),"tray tells user when missed");
+        Assert(!NeedsTick(reboot.AfterReminder(m,wake,true),wake),"one wake reminder, no catch-up burst");
+        Assert(Successor(m,reboot,ActionArgument("work",reboot.Token),wake,true)==null,"unseen break does not allow work");
+        Assert(Successor(m,reboot,ActionArgument("ack",work.Token),wake,false)==null,"stale action rejected");
+        Assert(Successor(m,reboot,"action=view",wake,false)==null,"card click not acknowledgement");
+        Assert(Successor(m,reboot,ActionArgument("ack",reboot.Token)+"&extra=1",wake,false)==null,"malformed action rejected");
+
+        var rest=Successor(m,pending,ActionArgument("ack",pending.Token),due.AddSeconds(30),false);
+        Assert(rest.Stage==Phase.Rest && rest.Due==pending.Due && !rest.RemindAt.HasValue,"prompt acknowledgement stops reminders and retains countdown");
+        var late=Successor(m,reboot,ActionArgument("ack",reboot.Token),wake,false);
+        Assert(late.Stage==Phase.Rest && late.Due==wake.AddMinutes(10),"late acknowledgement gets ten actual minutes");
+        var delayed=Successor(m,pending,ActionArgument("ack",pending.Token),due.AddMinutes(3),false);
+        Assert(delayed.Due==due.AddMinutes(13),"late but unexpired acknowledgement gets full rest");
+        Assert(Successor(m,rest,ActionArgument("work",rest.Token),due,false)==null,"rest cannot start work from toast prematurely");
+        Assert(Successor(m,rest,ActionArgument("work",rest.Token),due,true).Stage==Phase.Work,"explicit early tray shortcut still starts work");
+        Assert(Successor(m,work,ActionArgument("rest",work.Token),now,true).Due==now.AddMinutes(10),"explicit early rest stays available");
+
+        var snoozed=Successor(m,pending,ActionArgument("snooze",pending.Token),due,false);
+        Assert(snoozed.Stage==Phase.Snoozed && snoozed.Snoozed && snoozed.Due==due.AddMinutes(5) && !snoozed.RemindAt.HasValue,"one five minute deferral");
+        var rearmed=Advance(m,Cycle.Parse(snoozed.Serialize()),snoozed.Due);
+        Assert(rearmed.Snoozed && rearmed.Stage==Phase.PendingBreak && NeedsTick(rearmed,snoozed.Due),"reminds after a persisted deferral");
+        Assert(Successor(m,rearmed,ActionArgument("snooze",rearmed.Token),snoozed.Due,false)==null,"no second deferral");
+        Assert(!Payload(m,rearmed,snoozed.Due).GetXml().Contains("延后 5 分钟"),"no second deferral button");
+
+        var ready=Advance(m,late,late.Due);
+        Assert(ready.Stage==Phase.Ready && !Object.ReferenceEquals(late,ready),"acknowledged rest can end");
+        Assert(Object.ReferenceEquals(Advance(m,ready,ready.Due.AddDays(1)),ready),"work does not start on its own");
+        Assert(ready.AfterReminder(m,late.Due,true).RemindAt==null,"successful rest-end toast is one-shot");
+        Assert(ready.AfterReminder(m,late.Due,false).RemindAt.Value==late.Due.AddMinutes(2),"failed rest-end toast can retry");
+        var next=Successor(m,ready,ActionArgument("work",ready.Token),ready.Due,false);
+        Assert(next.Stage==Phase.Work && !next.Snoozed && next.Due==ready.Due.AddMinutes(30),"explicit work begins a new cycle");
+        Assert(Successor(m,ready,ActionArgument("work",late.Token),ready.Due,false)==null,"previous phase actions stay stale");
+
+        var pendingXml=Payload(m,pending,due);
+        Assert(pendingXml.SelectNodes("/toast[@scenario='reminder']").Length==1,"native reminder");
+        Assert(pendingXml.SelectNodes("/toast/actions/action").Length==3,"acknowledge, snooze and stop");
+        Assert(pendingXml.SelectNodes("/toast/actions/action").Item(0).Attributes.GetNamedItem("arguments").NodeValue.ToString()==ActionArgument("ack",pending.Token),"Windows XML click round-trip");
+        Assert(Payload(m,reboot,wake).GetXml().Contains("请先休息"),"notification acknowledges late state");
+        Assert(Payload(m,ready,ready.Due).GetXml().Contains("开始工作 30 分钟"),"ready notification has explicit start");
+        Assert(TrayText(new Mode(true),pending,wake).Length<63,"tooltip within Windows limit");
         return 0;
     }
 
