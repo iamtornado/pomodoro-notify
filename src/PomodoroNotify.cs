@@ -14,7 +14,7 @@ using Windows.Data.Xml.Dom;
 using Windows.UI.Notifications;
 
 [assembly:System.Reflection.AssemblyTitle("番茄钟")]
-[assembly:System.Reflection.AssemblyDescription("通过 Windows 原生通知提醒休息，由你开始下一轮工作")]
+[assembly:System.Reflection.AssemblyDescription("休息结束后等待回位，并通过 Windows 原生通知提醒")]
 [assembly:System.Reflection.AssemblyVersion("1.3.0.0")]
 [assembly:System.Reflection.AssemblyFileVersion("1.3.0.0")]
 
@@ -57,7 +57,7 @@ static class App {
 
     // A deadline and an acknowledgement are different facts. A pending break
     // survives a dismissed/muted toast, a suspended worker and an app restart.
-    internal enum Phase { Work, Snoozed, PendingBreak, Rest, Ready }
+    internal enum Phase { Work, Snoozed, PendingBreak, Rest, Ready, Hold }
     internal sealed class Cycle {
         internal readonly Phase Stage;
         internal readonly DateTimeOffset Due;
@@ -71,6 +71,11 @@ static class App {
         }
         internal Cycle AfterReminder(Mode mode,DateTimeOffset now,bool submitted) {
             return new Cycle(Stage,Due,Token,Snoozed,(Stage==Phase.PendingBreak || !submitted) ? now.Add(mode.ReminderInterval) : (DateTimeOffset?)null);
+        }
+        // Keep the Ready token so a Continue Rest click already queued by Windows
+        // can still cancel this automatic start. Explicit work gets a new token.
+        internal Cycle StartOnReturn(Mode mode,DateTimeOffset now) {
+            return new Cycle(Phase.Work,now.Add(mode.Duration(true)),Token,false,null);
         }
         internal string Serialize() {
             return "v2 "+Stage+" "+Ticks(Due)+" "+Token.ToString("N")+" "+(Snoozed?"1":"0")+" "+
@@ -118,6 +123,11 @@ static class App {
         if(current.Stage==Phase.Rest)
             return new Cycle(Phase.Ready,current.Due,current.Snoozed,now);
         return current; // Never turn an unseen break, or 'ready', into work.
+    }
+
+    static Cycle OnReturn(Mode mode,Cycle cycle,Guid readyToken,DateTimeOffset now,bool interactive) {
+        return interactive && cycle!=null && cycle.Stage==Phase.Ready &&
+            cycle.Token==readyToken && cycle.Due<=now ? cycle.StartOnReturn(mode,now) : null;
     }
 
     static bool NeedsTick(Cycle c,DateTimeOffset now) {
@@ -227,11 +237,15 @@ static class App {
     static XmlDocument Payload(Mode mode,Cycle c,DateTimeOffset now) {
         var xml=new XmlDocument();
         bool pending=c.Stage==Phase.PendingBreak;
-        string title=pending?(c.Due<=now?"请先休息":"工作时间到，该休息了"):"休息时间到";
+        bool started=c.Stage==Phase.Work;
+        string title=pending?(c.Due<=now?"请先休息":"工作时间到，该休息了"):
+            started?"已开始下一轮工作":"休息时间到";
+        string workLabel=mode.Label(true);
         string detail=pending?(c.Due<=now?"这轮休息还没有确认。点「已看到」，从现在开始完整休息。":
-            "休息已经开始。没点「已看到」会继续提醒。"):"准备好后，再手动开始下一轮工作。";
+            "休息已经开始。没点「已看到」会继续提醒。"):(started?workLabel+"。还想休息，可以点「继续休息」。":"等待回位。按键或点击鼠标后自动开始，也可手动开始。");
         if(mode.Demo) title="演示："+title;
-        string actions=pending ? Button("已看到","ack",c.Token) : Button(mode.Label(true),"work",c.Token);
+        string actions=pending ? Button("已看到","ack",c.Token) :
+            (started?"":Button(workLabel,"work",c.Token))+Button("继续休息","hold",c.Token);
         if(pending && !c.Snoozed) actions+=Button(mode.SnoozeLabel,"snooze",c.Token);
         actions+=Button("结束","stop",c.Token);
         // Break reminders get a single tray-process sound even if the toast
@@ -259,7 +273,8 @@ static class App {
 
     static string TrayText(Mode mode,Cycle c,DateTimeOffset now) {
         string prefix=mode.Title+" · ";
-        if(c.Stage==Phase.Ready) return prefix+"休息时间到，等待开始工作";
+        if(c.Stage==Phase.Ready) return prefix+"休息结束，等待回位";
+        if(c.Stage==Phase.Hold) return prefix+"继续休息，等待手动开始";
         if(c.Stage==Phase.PendingBreak && c.Due<=now) return prefix+"请先休息（未确认）";
         string phase=c.Stage==Phase.Work?"工作":c.Stage==Phase.Snoozed?"已延后":"休息";
         int seconds=(int)Math.Ceiling(Math.Max(0,(c.Due-now).TotalSeconds));
@@ -356,7 +371,8 @@ static class App {
             using(var breakIcon=CreateTrayIcon(Draw.Color.FromArgb(37,99,175)))
             using(var pendingIcon=CreateTrayIcon(Draw.Color.FromArgb(181,87,5)))
             using(var icon=new WinForms.NotifyIcon())
-            using(var timer=new WinForms.Timer()) {
+            using(var timer=new WinForms.Timer())
+            using(var input=new ReturnInput()) {
                 var work=new WinForms.ToolStripMenuItem();
                 var rest=new WinForms.ToolStripMenuItem();
                 var ack=new WinForms.ToolStripMenuItem("已看到");
@@ -392,9 +408,25 @@ static class App {
                     var now=DateTimeOffset.UtcNow;
                     if(NeedsTick(c,now)) Locked(mode,delegate { c=ProcessTime(mode,DateTimeOffset.UtcNow); return 0; });
                     if(c==null) return;
+                    input.Arm(c.Stage==Phase.Ready?(Guid?)c.Token:null);
+                    Guid signal;
+                    if(input.Take(out signal)) Locked(mode,delegate {
+                        var at=DateTimeOffset.UtcNow;
+                        var next=OnReturn(mode,Read(mode),signal,at,input.Interactive());
+                        if(next!=null) {
+                            Save(mode,next);
+                            ClearReminder(mode);
+                            mode.Log("started work after return");
+                            NotifyDue(mode,next,at);
+                        }
+                        c=Read(mode);
+                        return 0;
+                    });
+                    if(c==null) return;
+                    input.Arm(c.Stage==Phase.Ready?(Guid?)c.Token:null);
                     string label=TrayText(mode,c,now);
                     if(icon.Text!=label) icon.Text=label;
-                    var asset=c.Stage==Phase.Work?workIcon:c.Stage==Phase.Rest || c.Stage==Phase.Ready?breakIcon:pendingIcon;
+                    var asset=c.Stage==Phase.Work?workIcon:c.Stage==Phase.Rest || c.Stage==Phase.Ready || c.Stage==Phase.Hold?breakIcon:pendingIcon;
                     if(!Object.ReferenceEquals(icon.Icon,asset)) icon.Icon=asset;
                     if(!icon.Visible) {
                         icon.Visible=true;
@@ -409,7 +441,7 @@ static class App {
                     if(selected==null) { e.Cancel=true; return; }
                     work.Text=mode.TrayLabel(true,selected.Stage==Phase.Rest);
                     rest.Text=selected.Stage==Phase.PendingBreak?"从现在开始完整休息":mode.TrayLabel(false,selected.Stage==Phase.Work || selected.Stage==Phase.Snoozed);
-                    work.Enabled=selected.Stage==Phase.Ready || selected.Stage==Phase.Rest;
+                    work.Enabled=selected.Stage==Phase.Ready || selected.Stage==Phase.Rest || selected.Stage==Phase.Hold;
                     rest.Enabled=selected.Stage!=Phase.Rest;
                     ack.Visible=selected.Stage==Phase.PendingBreak;
                     snooze.Visible=selected.Stage==Phase.PendingBreak && !selected.Snoozed;
@@ -463,7 +495,10 @@ static class App {
         }
         if(IsAction(action,"snooze",phase.Token) && phase.Stage==Phase.PendingBreak && !phase.Snoozed)
             return new Cycle(Phase.Snoozed,now.Add(mode.SnoozeLength),true,null);
-        if(IsAction(action,"work",phase.Token) && (phase.Stage==Phase.Ready || (tray && phase.Stage==Phase.Rest)))
+        if(IsAction(action,"hold",phase.Token) && (phase.Stage==Phase.Ready || phase.Stage==Phase.Work))
+            return new Cycle(Phase.Hold,now,false,null);
+        if(IsAction(action,"work",phase.Token) && (phase.Stage==Phase.Ready || phase.Stage==Phase.Hold ||
+            (tray && phase.Stage==Phase.Rest)))
             return new Cycle(Phase.Work,now.Add(mode.Duration(true)),false,null);
         if(tray && IsAction(action,"rest",phase.Token) && phase.Stage!=Phase.Rest)
             return new Cycle(Phase.Rest,now.Add(mode.Duration(false)),phase.Snoozed,null);
@@ -477,7 +512,7 @@ static class App {
             Cycle c=Read(mode);
             bool tray=source=="tray";
             if(c!=null && IsAction(argument,"stop",c.Token) &&
-                (tray || c.Stage==Phase.PendingBreak || c.Stage==Phase.Ready)) {
+                (tray || c.Stage==Phase.PendingBreak || c.Stage==Phase.Ready || c.Stage==Phase.Work)) {
                 Stop(mode);
                 mode.Log("handled stop via "+source);
                 return 0;
@@ -669,6 +704,28 @@ static class App {
         Assert(next.Stage==Phase.Work && !next.Snoozed && next.Due==ready.Due.AddMinutes(30),"explicit work begins a new cycle");
         Assert(Successor(m,ready,ActionArgument("work",late.Token),ready.Due,false)==null,"previous phase actions stay stale");
 
+        Assert(ReturnInput.Intent(1,0,true) && !ReturnInput.Intent(1,1,true),"key down only");
+        Assert(ReturnInput.Intent(0,0x0002,true) && ReturnInput.Intent(0,0x0200,true) && ReturnInput.Intent(0,0x0080,true),"button release");
+        Assert(!ReturnInput.Intent(0,0,true) && !ReturnInput.Intent(0,0x0400,true) &&
+            !ReturnInput.Intent(0,0x0001,true),"movement, scroll and button down ignored");
+        Assert(!ReturnInput.Intent(1,0,false) && !ReturnInput.Intent(2,2,true),"no device and non-keyboard HID ignored");
+        Assert(OnReturn(m,late,late.Token,late.Due,true)==null &&
+            OnReturn(m,reboot,reboot.Token,wake,true)==null,"never bypass actual or unconfirmed rest");
+        Assert(OnReturn(m,ready,ready.Token,ready.Due.AddTicks(-1),true)==null &&
+            OnReturn(m,ready,ready.Token,ready.Due,false)==null &&
+            OnReturn(m,ready,late.Token,ready.Due,true)==null,"early, locked/suspended or stale input ignored");
+        var resumed=OnReturn(m,ready,ready.Token,ready.Due.AddMinutes(12),true);
+        Assert(resumed.Stage==Phase.Work && resumed.Due==ready.Due.AddMinutes(42),"fresh 30 minutes after real return");
+        Assert(OnReturn(m,resumed,ready.Token,ready.Due.AddMinutes(13),true)==null,"never extend repeatedly");
+        var hold=Successor(m,ready,ActionArgument("hold",ready.Token),ready.Due,false);
+        Assert(Cycle.Parse(hold.Serialize()).Stage==Phase.Hold &&
+            Advance(m,hold,wake)==hold && OnReturn(m,hold,hold.Token,wake,true)==null,"continue rest waits indefinitely");
+        Assert(Successor(m,hold,ActionArgument("work",hold.Token),wake,true).Stage==Phase.Work,"manual start after hold");
+        Assert(Successor(m,resumed,ActionArgument("hold",ready.Token),ready.Due.AddMinutes(12),false).Stage==Phase.Hold,
+            "continue rest still works if its click triggered auto-start");
+        Assert(Successor(m,next,ActionArgument("hold",ready.Token),ready.Due,false)==null,"old hold cannot cancel explicit work");
+        Assert(Payload(m,resumed,ready.Due.AddMinutes(12)).GetXml().Contains("继续休息"),"automatic work notification has override");
+
         var pendingXml=Payload(m,pending,due);
         Assert(pendingXml.SelectNodes("/toast[@scenario='reminder']").Length==1,"native reminder");
         Assert(pendingXml.SelectNodes("/toast/actions/action").Length==3,"acknowledge, snooze and stop");
@@ -677,6 +734,108 @@ static class App {
         Assert(Payload(m,ready,ready.Due).GetXml().Contains("开始工作 30 分钟"),"ready notification has explicit start");
         Assert(TrayText(new Mode(true),pending,wake).Length<63,"tooltip within Windows limit");
         return 0;
+    }
+
+    // Raw Input is registered only for Ready in the interactive session. Do not
+    // read or retain key codes, text, pointer position, or anything about the
+    // foreground window. No hooks, injected input, or input history.
+    sealed class ReturnInput : WinForms.NativeWindow, IDisposable {
+        const int InputMessage=0x00ff, SessionChange=0x02b1, PowerBroadcast=0x0218;
+        const uint InputSink=0x100, RemoveDevice=1, RawData=0x10000003;
+        const uint MouseUp=0x02aa; // left, right, middle and both auxiliary buttons
+        static readonly uint HeaderBytes=(uint)(8+2*IntPtr.Size);
+        readonly IntPtr buffer=Marshal.AllocHGlobal(128);
+        bool sessionRegistered, registered, locked, suspended;
+        Guid? token, candidate;
+        uint armedAt;
+        internal ReturnInput() {
+            try {
+                CreateHandle(new WinForms.CreateParams());
+                sessionRegistered=WTSRegisterSessionNotification(Handle,0);
+            } catch(System.ComponentModel.Win32Exception) { /* manual start remains available */ }
+        }
+        internal bool Interactive() {
+            if(!sessionRegistered || locked || suspended) return false;
+            var desktop=OpenInputDesktop(0,false,1); // DESKTOP_READOBJECTS
+            if(desktop==IntPtr.Zero) return false;
+            try {
+                var name=new System.Text.StringBuilder(64);
+                uint bytes;
+                return GetUserObjectInformation(desktop,2,name,128,out bytes) &&
+                    String.Equals(name.ToString(),"Default",StringComparison.OrdinalIgnoreCase);
+            } finally { CloseDesktop(desktop); }
+        }
+        RawDevice[] Devices(uint flags,IntPtr hwnd) {
+            return new[] {
+                new RawDevice { Page=1,Usage=2,Flags=flags,Window=hwnd },
+                new RawDevice { Page=1,Usage=6,Flags=flags,Window=hwnd }
+            };
+        }
+        internal void Arm(Guid? ready) {
+            if(ready.HasValue && registered && token==ready) return;
+            if(registered) {
+                RegisterRawInputDevices(Devices(RemoveDevice,IntPtr.Zero),2,(uint)Marshal.SizeOf(typeof(RawDevice)));
+                registered=false;
+            }
+            token=null;
+            candidate=null;
+            if(ready.HasValue && Interactive()) {
+                registered=RegisterRawInputDevices(Devices(InputSink,Handle),2,(uint)Marshal.SizeOf(typeof(RawDevice)));
+                if(registered) { token=ready; armedAt=GetTickCount(); }
+            }
+        }
+        internal bool Take(out Guid ready) {
+            ready=candidate.GetValueOrDefault();
+            bool had=candidate.HasValue;
+            candidate=null;
+            return had;
+        }
+        internal static bool Intent(int type,uint flags,bool hasDevice) {
+            return hasDevice && (type==1?(flags&1)==0:type==0 && (flags&MouseUp)!=0);
+        }
+        protected override void WndProc(ref WinForms.Message m) {
+            if(m.Msg==SessionChange) {
+                long change=m.WParam.ToInt64();
+                if(change==2 || change==4 || change==6 || change==7) { locked=true; Arm(null); }
+                if(change==1 || change==3 || change==5 || change==8) { Arm(null); locked=false; }
+            } else if(m.Msg==PowerBroadcast) {
+                long change=m.WParam.ToInt64();
+                if(change==4) { suspended=true; Arm(null); }
+                if(change==7 || change==18) { Arm(null); suspended=false; }
+            } else if(m.Msg==InputMessage && token.HasValue && !candidate.HasValue &&
+                unchecked((int)((uint)GetMessageTime()-armedAt))>0) {
+                uint n=128;
+                uint size=GetRawInputData(m.LParam,RawData,buffer,ref n,HeaderBytes);
+                if(size>=HeaderBytes+8 && size<=128) {
+                    int type=Marshal.ReadInt32(buffer,0);
+                    bool hasDevice=Marshal.ReadIntPtr(buffer,8)!=IntPtr.Zero;
+                    if((type==0 || type==1) &&
+                        Intent(type,(ushort)Marshal.ReadInt16(buffer,(int)HeaderBytes+(type==0?4:2)),hasDevice) &&
+                        Interactive()) candidate=token;
+                }
+            }
+            base.WndProc(ref m);
+        }
+        public void Dispose() {
+            Arm(null);
+            if(sessionRegistered) WTSUnRegisterSessionNotification(Handle);
+            if(Handle!=IntPtr.Zero) DestroyHandle();
+            Marshal.FreeHGlobal(buffer);
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct RawDevice { public ushort Page,Usage; public uint Flags; public IntPtr Window; }
+        [DllImport("user32.dll",SetLastError=true)] static extern bool RegisterRawInputDevices(
+            [In] RawDevice[] devices,uint count,uint size);
+        [DllImport("user32.dll",SetLastError=true)] static extern uint GetRawInputData(
+            IntPtr input,uint command,IntPtr data,ref uint count,uint headerSize);
+        [DllImport("user32.dll")] static extern int GetMessageTime();
+        [DllImport("kernel32.dll")] static extern uint GetTickCount();
+        [DllImport("user32.dll",SetLastError=true)] static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
+        [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+        [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool GetUserObjectInformation(
+            IntPtr handle,int index,System.Text.StringBuilder name,uint length,out uint needed);
+        [DllImport("wtsapi32.dll",SetLastError=true)] static extern bool WTSRegisterSessionNotification(IntPtr window,uint flags);
+        [DllImport("wtsapi32.dll")] static extern bool WTSUnRegisterSessionNotification(IntPtr window);
     }
 
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
