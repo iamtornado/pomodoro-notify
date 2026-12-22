@@ -15,8 +15,8 @@ using Windows.UI.Notifications;
 
 [assembly:System.Reflection.AssemblyTitle("番茄钟")]
 [assembly:System.Reflection.AssemblyDescription("休息结束后等待回位，并通过 Windows 原生通知提醒")]
-[assembly:System.Reflection.AssemblyVersion("1.3.0.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.3.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.4.0.0")]
 
 static class App {
     const string Group = "PomodoroNotify";
