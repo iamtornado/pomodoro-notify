@@ -16,7 +16,7 @@
 - 程序不随 Windows 开机启动；重登后重新打开「番茄钟」，会按保存的截止时间恢复。反复打开不会重置正在进行的计时或恢复延后次数；休眠后最多补一条当前提醒，不会把错过的提醒一股脑弹出来。
 - 在源码目录运行 **build.cmd**，用 Windows 自带的 C# 编译器生成 **out\PomodoroNotify.exe** 并执行逻辑测试，无需下载 NuGet 依赖。用新版 exe 覆盖安装时，先结束上一轮计时。
 - 在 PowerShell 中执行 `& "$env:LOCALAPPDATA\Programs\PomodoroNotify\PomodoroNotify.exe" --stop` 可结束当前计时；`--uninstall` 可移除本用户的快捷方式和通知注册，再手动移除程序目录。
-- **out\PomodoroNotify.exe --demo** 尝试各 8 秒的工作与休息，和正式计时分开；**--demo-remove** 移除演示入口（演示每 2 秒提醒、可延后 5 秒）。
+- **out\PomodoroNotify.exe --demo** 尝试各 8 秒的工作与休息，和正式计时分开；**--demo-remove** 移除演示入口（演示每 8 秒提醒、可延后 5 秒）。
 
 Windows 可能隐藏通知横幅（例如勿扰模式）。右键托盘图标仍可确认、延后或结束，不影响休息提醒的状态。
 
