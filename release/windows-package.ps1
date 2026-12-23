@@ -14,6 +14,7 @@ $readme = Join-Path $root 'README.md'
 $fx = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $meta = Join-Path $env:WINDIR 'System32\WinMetadata'
 $runtimeFacade = Join-Path $env:WINDIR 'Microsoft.NET\assembly\GAC_MSIL\System.Runtime\v4.0_4.0.0.0__b03f5f7f11d50a3a\System.Runtime.dll'
+$winrtInteropFacade = Join-Path $env:WINDIR 'Microsoft.NET\assembly\GAC_MSIL\System.Runtime.InteropServices.WindowsRuntime\v4.0_4.0.0.0__b03f5f7f11d50a3a\System.Runtime.InteropServices.WindowsRuntime.dll'
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Visual Studio C# compiler locator not found.' }
 $vs = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath
@@ -24,7 +25,7 @@ if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw 'Roslyn compiler 
 $framework = @('mscorlib.dll','System.dll','System.Core.dll','System.Windows.Forms.dll','System.Drawing.dll','System.Runtime.WindowsRuntime.dll')
 $references = @($framework | ForEach-Object { Join-Path $fx $_ }) + @(
     (Join-Path $meta 'Windows.UI.winmd'), (Join-Path $meta 'Windows.Data.winmd'),
-    (Join-Path $meta 'Windows.Foundation.winmd'), $runtimeFacade
+    (Join-Path $meta 'Windows.Foundation.winmd'), $runtimeFacade, $winrtInteropFacade
 )
 foreach ($inputFile in @($source,$readme) + $references) {
     if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) { throw "Missing build input: $inputFile" }

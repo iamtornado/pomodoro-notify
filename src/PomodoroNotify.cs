@@ -20,6 +20,10 @@ using Windows.UI.Notifications;
 
 static class App {
     const string Group = "PomodoroNotify";
+    // Retain the currently displayed WinRT toast until it is replaced.
+    // Both the in-process and COM activation paths share the guarded Click handler.
+    static ToastNotification currentToast;
+    static Windows.Foundation.TypedEventHandler<ToastNotification,object> currentToastHandler;
     const string RegisterRoot = @"Software\Classes\";
     static readonly string Local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     static string CurrentExe { get { return typeof(App).Assembly.Location; } }
@@ -38,7 +42,7 @@ static class App {
         internal TimeSpan Duration(bool work) { return Demo ? TimeSpan.FromSeconds(8) : TimeSpan.FromMinutes(work?30:10); }
         string DurationLabel(bool work) { return Demo?"8 秒":work?"30 分钟":"10 分钟"; }
         internal string Label(bool work) { return (work?"开始工作 ":"休息 ")+DurationLabel(work); }
-        internal TimeSpan ReminderInterval { get { return Demo ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(2); } }
+        internal TimeSpan ReminderInterval { get { return Demo ? TimeSpan.FromSeconds(8) : TimeSpan.FromMinutes(2); } }
         internal TimeSpan SnoozeLength { get { return Demo ? TimeSpan.FromSeconds(5) : TimeSpan.FromMinutes(5); } }
         internal string SnoozeLabel { get { return Demo ? "延后 5 秒" : "延后 5 分钟"; } }
         internal string TrayLabel(bool work,bool active) {
@@ -305,6 +309,13 @@ static class App {
         catch(Exception e) { mode.Log("old reminder cleanup failed 0x"+e.HResult.ToString("X8")); }
     }
 
+    static void DetachToast(Mode mode,ToastNotification toast,Windows.Foundation.TypedEventHandler<ToastNotification,object> handler) {
+        if(toast!=null && handler!=null) {
+            try { toast.Activated-=handler; }
+            catch(Exception e) { mode.Log("notification event detach failed 0x"+e.HResult.ToString("X8")); }
+        }
+    }
+
     static bool NotifyDue(Mode mode,Cycle c,DateTimeOffset now) {
         if(c.Stage==Phase.PendingBreak) {
             try { System.Media.SystemSounds.Exclamation.Play(); }
@@ -317,7 +328,30 @@ static class App {
                 // Reuse one Toast slot on every retry rather than adding entries.
                 Tag="timer-current",Group=Group
             };
-            n.Show(toast);
+            // Desktop toasts can deliver activation to the submitting process.
+            // Keep the native COM activator for activation after the process exits.
+            // Extract only the supplied action, then leave the WinRT callback promptly.
+            Windows.Foundation.TypedEventHandler<ToastNotification,object> handler=null;
+            try {
+                handler=delegate(ToastNotification sender,object args) {
+                    var activated=args as ToastActivatedEventArgs;
+                    if(activated==null) { mode.Log("notification event without action arguments"); return; }
+                    string argument=activated.Arguments;
+                    ThreadPool.QueueUserWorkItem(delegate {
+                        try { Click(mode,mode.Id,argument,"notification-event"); }
+                        catch(Exception e) { mode.Log("notification event error 0x"+e.HResult.ToString("X8")); }
+                    });
+                };
+                toast.Activated+=handler;
+            } catch(Exception e) {
+                handler=null;
+                mode.Log("notification event hook unavailable 0x"+e.HResult.ToString("X8"));
+            }
+            try { n.Show(toast); }
+            catch { DetachToast(mode,toast,handler); throw; }
+            DetachToast(mode,currentToast,currentToastHandler);
+            currentToast=toast;
+            currentToastHandler=handler;
             mode.Log("notification submitted "+c.Stage);
             return true;
         } catch(Exception e) {
@@ -349,8 +383,12 @@ static class App {
         int rc=0;
         var ui=new Thread(delegate() {
             try {
+                Marshal.ThrowExceptionForHR(SetCurrentProcessExplicitAppUserModelID(mode.Id));
                 WinForms.Application.SetUnhandledExceptionMode(WinForms.UnhandledExceptionMode.ThrowException,true);
                 RunTray(mode);
+                DetachToast(mode,currentToast,currentToastHandler);
+                currentToast=null;
+                currentToastHandler=null;
             }
             catch(Exception e) { mode.Log("tray error "+e.GetType().Name+" "+e.Message); rc=1; }
         });
@@ -506,7 +544,8 @@ static class App {
     }
 
     static int Click(Mode mode,string id,string argument,string source) {
-        if(id!=mode.Id) return 0;
+        if(id!=mode.Id) { mode.Log("ignored activation app ID mismatch via "+source); return 0; }
+        mode.Log("received action via "+source);
         return Locked(mode,delegate {
             var now=DateTimeOffset.UtcNow;
             Cycle c=Read(mode);
@@ -523,7 +562,7 @@ static class App {
             if(c!=null && !Object.ReferenceEquals(Advance(mode,c,now),c))
                 c=ProcessTime(mode,now);
             Cycle next=Successor(mode,c,argument,now,tray);
-            if(next==null) return 0;
+            if(next==null) { mode.Log("ignored inactive or stale action via "+source); return 0; }
             Begin(mode,next);
             ClearReminder(mode);
             mode.Log("handled "+next.Stage+" via "+source);
@@ -586,7 +625,27 @@ static class App {
             ((IPersistFile)native).Load(mode.Link,0);
             var path=new System.Text.StringBuilder(32768);
             native.GetPath(path,path.Capacity,IntPtr.Zero,0);
-            return String.Equals(path.ToString(),exe,StringComparison.OrdinalIgnoreCase);
+            var arguments=new System.Text.StringBuilder(1024);
+            native.GetArguments(arguments,arguments.Capacity);
+            if(!String.Equals(path.ToString(),exe,StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(arguments.ToString(),mode.Demo?"--demo":"",StringComparison.Ordinal)) return false;
+            // A shortcut from an older run can have the correct executable but
+            // stale AUMID or activator properties. Repair only our own shortcut.
+            var store=(IPropertyStore)native;
+            var idKey=new PROPERTYKEY(5);
+            PROPVARIANT id;
+            store.GetValue(ref idKey,out id);
+            try {
+                if(id.vt!=31 || id.pointer==IntPtr.Zero ||
+                    !String.Equals(Marshal.PtrToStringUni(id.pointer),mode.Id,StringComparison.Ordinal)) return false;
+            } finally { PropVariantClear(ref id); }
+            var clsidKey=new PROPERTYKEY(26);
+            PROPVARIANT clsid;
+            store.GetValue(ref clsidKey,out clsid);
+            try {
+                return clsid.vt==72 && clsid.pointer!=IntPtr.Zero &&
+                    (Guid)Marshal.PtrToStructure(clsid.pointer,typeof(Guid))==mode.Clsid;
+            } finally { PropVariantClear(ref clsid); }
         } catch(COMException) { return false; }
         finally { Marshal.FinalReleaseComObject(native); }
     }
@@ -600,6 +659,7 @@ static class App {
     }
 
     static int ServeActivation(Mode mode) {
+        mode.Log("COM activator started");
         using(var finished=new ManualResetEvent(false)) {
             var factory=new Factory(mode,finished);
             Guid clsid=mode.Clsid;
@@ -609,7 +669,7 @@ static class App {
                 Marshal.ThrowExceptionForHR(CoRegisterClassObject(ref clsid,p,4,1,out reg));
             } finally { Marshal.Release(p); }
             try {
-                if(!finished.WaitOne(TimeSpan.FromSeconds(20))) return 3;
+                if(!finished.WaitOne(TimeSpan.FromSeconds(20))) { mode.Log("COM activator timed out without callback"); return 3; }
                 Thread.Sleep(150);
                 return 0;
             } finally { CoRevokeClassObject(reg); GC.KeepAlive(factory); }
@@ -636,6 +696,7 @@ static class App {
         readonly Mode mode; readonly ManualResetEvent finished;
         internal Activation(Mode mode,ManualResetEvent finished) { this.mode=mode; this.finished=finished; }
         public int Activate(string appId,string args,IntPtr userInput,uint count) {
+            mode.Log("COM notification callback received");
             try { return Click(mode,appId,args,"notification"); }
             catch(Exception e) { mode.Log("activation error "+e.GetType().Name+" "+e.Message); return e.HResult; }
             finally { finished.Set(); }
@@ -680,6 +741,7 @@ static class App {
 
         var rest=Successor(m,pending,ActionArgument("ack",pending.Token),due.AddSeconds(30),false);
         Assert(rest.Stage==Phase.Rest && rest.Due==pending.Due && !rest.RemindAt.HasValue,"prompt acknowledgement stops reminders and retains countdown");
+        Assert(Successor(m,rest,ActionArgument("ack",pending.Token),due.AddSeconds(31),false)==null,"duplicate delivery through WinRT and COM cannot acknowledge a later stage");
         var late=Successor(m,reboot,ActionArgument("ack",reboot.Token),wake,false);
         Assert(late.Stage==Phase.Rest && late.Due==wake.AddMinutes(10),"late acknowledgement gets ten actual minutes");
         var delayed=Successor(m,pending,ActionArgument("ack",pending.Token),due.AddMinutes(3),false);
@@ -874,7 +936,7 @@ static class App {
         void SetDescription([MarshalAs(UnmanagedType.LPWStr)]string x);
         void GetWorkingDirectory(IntPtr b,int n);
         void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)]string x);
-        void GetArguments(IntPtr b,int n);
+        void GetArguments([Out,MarshalAs(UnmanagedType.LPWStr)]System.Text.StringBuilder b,int n);
         void SetArguments([MarshalAs(UnmanagedType.LPWStr)]string x);
         void GetHotkey(out short key); void SetHotkey(short key);
         void GetShowCmd(out int cmd); void SetShowCmd(int cmd);
